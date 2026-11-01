@@ -158,9 +158,17 @@ Resources:
         Variables:
           TABLE_NAME: !Ref AkiUtilsTable
           STEAM_NEWS_WEBHOOK_URL: !Ref SteamWebHookUrl
+          # Translate non-Japanese (mostly English) news into Japanese before posting.
+          TRANSLATION_ENABLED: "true"
+          TRANSLATION_MODEL_ID: jp.anthropic.claude-haiku-4-5-20251001-v1:0
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref AkiUtilsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: "*"
       Events:
         ScheduleEvent:
           Type: Schedule
