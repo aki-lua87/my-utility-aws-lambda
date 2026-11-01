@@ -63,6 +63,11 @@ JAPANESE_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
 PATCH_KEYWORDS = ["アップデート", "メンテナンス", "調整", "バランス", "修正", "強化", "弱体", "不具合"]
 # Title substrings that should be excluded from Bedrock analysis regardless of other conditions
 EXCLUDED_TITLE_KEYWORDS = ["星導使の", "PV"]
+# Manual cost corrections keyed by role code, for when the API lags behind in-game cost changes.
+# Remove an entry once the API reports the correct cost.
+COST_OVERRIDES: dict[str, str] = {
+    "18": "2.5",  # セラフィム: 2.0 -> 2.5 (API still reports 2.0 as of list_id 188)
+}
 
 # Image generation constants
 THUMBNAIL_SIZE = 80  # Character thumbnail size
@@ -525,11 +530,28 @@ def fetch_ranking_data(list_id: int) -> dict[str, Any] | None:
 
         data = response.json()
         logger.info(f"Fetched data for list_id {list_id}: code={data.get('code')}, data_count={len(data.get('data', []))}")
+        apply_cost_overrides(data.get("data") or [])
         return data
 
     except Exception as e:
         logger.error(f"Error fetching data for list_id {list_id}: {e}")
         return None
+
+
+def apply_cost_overrides(data: list[dict[str, Any]]) -> None:
+    """Overwrite role costs in place using COST_OVERRIDES.
+
+    Applied at fetch time so images, analysis, and week-to-week comparison all see the same cost.
+
+    Args:
+        data: Ranking data list from API
+    """
+    for item in data:
+        role = item.get("role") or {}
+        override = COST_OVERRIDES.get(str(role.get("code", item.get("role_code", ""))))
+        if override and role.get("cost") != override:
+            logger.info(f"Cost override: {role.get('name_jp')} {role.get('cost')} -> {override}")
+            role["cost"] = override
 
 
 def find_latest_data(start_list_id: int) -> tuple[list[dict[str, Any]], int]:
