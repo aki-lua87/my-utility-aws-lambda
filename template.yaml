@@ -107,6 +107,8 @@ Resources:
     Properties:
       CodeUri: src/web_api/vrc-ranking/
       Handler: app.lambda_handler
+      # 128 MB gives too little CPU: cold starts took ~3 s (boto3 client setup). Peak memory was 94 MB.
+      MemorySize: 256
       Environment:
         Variables:
           TABLE_NAME: !Ref VrcRankingTable

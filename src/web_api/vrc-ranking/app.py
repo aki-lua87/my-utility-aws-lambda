@@ -18,6 +18,7 @@ deserializer = TypeDeserializer()
 _configuration = None
 _configuration_at = 0
 _ddb = None
+_ssm = None
 
 
 class RequestError(Exception):
@@ -29,7 +30,7 @@ def configuration():
     global _configuration, _configuration_at
     if _configuration is None or time.time() - _configuration_at > 60:
         parameter = os.environ["CONFIG_PARAMETER"]
-        raw = boto3.client("ssm").get_parameter(Name=parameter, WithDecryption=True)["Parameter"]["Value"]
+        raw = ssm().get_parameter(Name=parameter, WithDecryption=True)["Parameter"]["Value"]
         value = json.loads(raw)
         if not isinstance(value.get("worlds"), dict):
             raise RuntimeError("Invalid ranking configuration")
@@ -51,6 +52,27 @@ def db():
     if _ddb is None:
         _ddb = boto3.client("dynamodb")
     return _ddb
+
+
+def ssm():
+    # Reuse one client: creating a boto3 client is CPU-heavy (seconds at 128 MB), so the 60 s
+    # configuration refresh must not rebuild it.
+    global _ssm
+    if _ssm is None:
+        _ssm = boto3.client("ssm")
+    return _ssm
+
+
+def _warm_up():
+    """Build clients and load configuration during the Lambda init phase instead of the first request.
+
+    Failures are ignored here; the request path retries and reports them as before.
+    """
+    try:
+        db()
+        configuration()
+    except Exception:
+        logger.warning("VRChat ranking warm-up skipped")
 
 
 def pack(item):
@@ -193,3 +215,8 @@ def lambda_handler(event, context):
         # Do not log exceptions containing SSM configuration or encrypted query strings.
         logger.error("VRChat ranking request failed")
         return response(503, {"status": "error", "error": "temporarily_unavailable"})
+
+
+# Only inside Lambda (not tests / local imports): do the expensive setup in the init phase.
+if os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+    _warm_up()
