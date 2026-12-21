@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import boto3
@@ -27,12 +27,23 @@ logger.setLevel(logging.INFO)
 dynamodb = boto3.resource("dynamodb")
 table_name = os.environ.get("TABLE_NAME", "aki-utils-dev")
 table = dynamodb.Table(table_name)
+bedrock = boto3.client("bedrock-runtime", region_name="ap-northeast-1")
+translation_enabled = os.environ.get("TRANSLATION_ENABLED", "false").lower() == "true"
+translation_model_id = os.environ.get("TRANSLATION_MODEL_ID", "jp.anthropic.claude-haiku-4-5-20251001-v1:0")
 
 # Constants
 P_KEY_PREFIX = "steam_news"
 APP_ID_SK_PREFIX = "appid_"
 NEWS_SK_PREFIX = "news_"
 NEWS_MAX_AGE_DAYS = 4
+DESCRIPTION_MAX_LENGTH = 500  # Discord embed description is truncated to this length
+TRANSLATION_INPUT_LIMIT = 1500  # Source description chars sent for translation (only ~500 are posted)
+TRANSLATION_MAX_TOKENS = 1500
+TRANSLATION_NOTICE = "🌐 この記事は英語の原文をAIで日本語に翻訳しています"
+
+# Hiragana + Katakana unicode ranges for Japanese detection
+JAPANESE_RE = re.compile("[぀-ゟ゠-ヿ]")
+LATIN_RE = re.compile(r"[A-Za-z]")
 
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -321,8 +332,8 @@ def is_recent(entry: Any, max_age_days: int = NEWS_MAX_AGE_DAYS) -> bool:
     if not timestamp:
         return True
 
-    published_at = datetime.fromtimestamp(timestamp, tz=timezone.utc)
-    return datetime.now(tz=timezone.utc) - published_at <= timedelta(days=max_age_days)
+    published_at = datetime.fromtimestamp(timestamp, tz=UTC)
+    return datetime.now(tz=UTC) - published_at <= timedelta(days=max_age_days)
 
 
 def strip_html_tags(text: str) -> str:
@@ -368,13 +379,22 @@ def post_to_discord(app_id: str, game_title: str, entry: Any, webhook_url: str =
         # Remove HTML tags from description
         description = strip_html_tags(description)
 
+        translated = False
+        if translation_enabled and needs_translation(title, description):
+            result = translate_to_japanese(title, description[:TRANSLATION_INPUT_LIMIT])
+            if result:
+                title, description = result
+                translated = True
+
         # Truncate title if too long (Discord embed title limit is 256)
         if len(title) > 256:
             title = title[:253] + "..."
 
         # Truncate description if too long (Discord embed description limit is 4096)
-        if len(description) > 500:
-            description = description[:497] + "..."
+        if len(description) > DESCRIPTION_MAX_LENGTH:
+            description = description[: DESCRIPTION_MAX_LENGTH - 3] + "..."
+        if translated:
+            description = f"{TRANSLATION_NOTICE}\n\n{description}"
 
         # Create Discord embed
         embed = {
@@ -383,7 +403,9 @@ def post_to_discord(app_id: str, game_title: str, entry: Any, webhook_url: str =
             "description": description,
             "color": 0x1B2838,  # Steam blue color
             "author": {"name": game_title},
-            "footer": {"text": f"Steam App ID: {app_id} | {pub_date}"},
+            "footer": {
+                "text": f"Steam App ID: {app_id} | {pub_date}" + (" | AI翻訳" if translated else "")
+            },
         }
 
         payload = {"embeds": [embed]}
@@ -396,3 +418,65 @@ def post_to_discord(app_id: str, game_title: str, entry: Any, webhook_url: str =
     except Exception as e:
         logger.error(f"Error posting to Discord: {e}", exc_info=True)
         # Don't raise - continue processing even if Discord post fails
+
+
+def needs_translation(title: str, description: str) -> bool:
+    """Return True if the news looks non-Japanese (no kana, but has Latin letters).
+
+    Args:
+        title: News title
+        description: News description (HTML stripped)
+
+    Returns:
+        True if the news should be translated into Japanese
+    """
+    text = f"{title} {description}"
+    return not JAPANESE_RE.search(text) and bool(LATIN_RE.search(text))
+
+
+def translate_to_japanese(title: str, description: str) -> tuple[str, str] | None:
+    """Translate news title and description into Japanese via Bedrock.
+
+    Args:
+        title: News title
+        description: News description (HTML stripped)
+
+    Returns:
+        Tuple of (translated_title, translated_description), or None on failure
+    """
+    prompt = f"""以下はゲームのSteamニュース記事のタイトルと本文です。自然な日本語に翻訳してください。
+ゲーム名・キャラクター名・固有名詞は無理に訳さずそのままで構いません。
+本文が途中で切れている場合は、切れたところまでを翻訳してください。
+出力は次のJSONオブジェクトのみとし、説明や前置きは書かないでください。
+{{"title": "翻訳したタイトル", "description": "翻訳した本文"}}
+
+# タイトル
+{title}
+
+# 本文
+{description}"""
+
+    try:
+        response = bedrock.converse(
+            modelId=translation_model_id,
+            messages=[{"role": "user", "content": [{"text": prompt}]}],
+            inferenceConfig={"maxTokens": TRANSLATION_MAX_TOKENS},
+        )
+        content = response["output"]["message"]["content"]
+        text = next((block["text"] for block in content if block.get("text")), "")
+        # Tolerate code fences or stray text around the JSON object
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if not match:
+            raise ValueError("Translation response did not contain a JSON object")
+        translated = json.loads(match.group(0))
+        translated_title = str(translated.get("title", "")).strip()
+        translated_description = str(translated.get("description", "")).strip()
+        if not translated_title:
+            raise ValueError("Translation response is missing title")
+        logger.info(f"Translated news: {title} -> {translated_title}")
+        return translated_title, translated_description
+
+    except Exception as e:
+        logger.error(f"Error translating news '{title}': {e}", exc_info=True)
+        # Fall back to the original text so the post still goes out
+        return None
