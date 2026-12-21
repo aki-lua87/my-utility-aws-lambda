@@ -43,9 +43,44 @@ Parameters:
     Type: String
     Description: Discord webhook URL for posting new Steam game notifications
     NoEcho: true
+  # --- Cloud usage daily report (all optional; defaults keep existing deploys working) ---
+  CloudUsageConfigParameter:
+    Type: String
+    Default: ""
+    Description: >-
+      SSM SecureString parameter (JSON: discord_webhook_url, cloudflare_api_token).
+      Empty = /aki-utils/<Environment>/cloud-usage/config
+  CloudflareAccountId:
+    Type: String
+    Default: ""
+    Description: Cloudflare account ID to monitor (empty = Cloudflare section reports "設定不足")
+  CloudUsageAwsRegions:
+    Type: String
+    Default: ap-northeast-1
+    Description: Comma-separated AWS regions to monitor
+  CloudUsageExcludedResources:
+    Type: String
+    Default: ""
+    Description: "Comma-separated exclusions: name/id patterns, optionally prefixed with service (lambda:, apigateway:, dynamodb:, workers:, pages:, d1:)"
+  CloudUsageHideInactive:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Omit resources with no activity on the target day
+  CloudUsageShowLambdaDetails:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Show the per-function Lambda section in the daily report (errors/throttles are always listed in the summary)
+  CloudUsageScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Enable the daily schedule after the SSM config parameter has been created
 
 Conditions:
   HasVrcRankingConfigParameter: !Not [!Equals [!Ref VrcRankingConfigParameter, ""]]
+  HasCloudUsageConfigParameter: !Not [!Equals [!Ref CloudUsageConfigParameter, ""]]
 
 Resources:
   VrcRankingTable:
@@ -331,6 +366,71 @@ Resources:
             Schedule: cron(0 3 1 * ? *)
             Description: Monthly AWS cost report on 1st of each month at 12:00 JST (Cost Explorer / $0.01)
             Enabled: true
+
+  # Daily Cloudflare / AWS usage report (independent of the AWS cost report above).
+  # Uses only GetMetricStatistics / ListMetrics (CloudWatch free tier) and one item in AkiUtilsTable.
+  CloudUsageDailyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/batch/cloud-usage/
+      Handler: app.lambda_handler
+      Timeout: 300
+      MemorySize: 256
+      EventInvokeConfig:
+        MaximumRetryAttempts: 1
+      Environment:
+        Variables:
+          CONFIG_PARAMETER: !If
+            - HasCloudUsageConfigParameter
+            - !Ref CloudUsageConfigParameter
+            - !Sub /aki-utils/${Environment}/cloud-usage/config
+          CLOUDFLARE_ACCOUNT_ID: !Ref CloudflareAccountId
+          AWS_REGIONS: !Ref CloudUsageAwsRegions
+          EXCLUDED_RESOURCES: !Ref CloudUsageExcludedResources
+          HIDE_INACTIVE_RESOURCES: !Ref CloudUsageHideInactive
+          SHOW_LAMBDA_DETAILS: !Ref CloudUsageShowLambdaDetails
+          EXCLUDE_SELF: "true"
+          TABLE_NAME: !Ref AkiUtilsTable
+      Policies:
+        - Statement:
+            # Read-only discovery + standard metrics (List* / Get* only; no detailed metrics are enabled)
+            - Effect: Allow
+              Action:
+                - cloudwatch:GetMetricStatistics
+                - cloudwatch:ListMetrics
+                - lambda:ListFunctions
+                - dynamodb:ListTables
+              Resource: "*"
+            - Effect: Allow
+              Action: apigateway:GET
+              Resource:
+                - !Sub arn:${AWS::Partition}:apigateway:*::/restapis
+                - !Sub arn:${AWS::Partition}:apigateway:*::/apis
+            # Single state item (last reported date / resource inventory / D1 size) in the existing table
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt AkiUtilsTable.Arn
+              Condition:
+                ForAllValues:StringEquals:
+                  dynamodb:LeadingKeys:
+                    - CLOUD_USAGE
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub
+                - arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ConfigPath}
+                - ConfigPath: !If
+                    - HasCloudUsageConfigParameter
+                    - !Ref CloudUsageConfigParameter
+                    - !Sub /aki-utils/${Environment}/cloud-usage/config
+      Events:
+        ScheduleEvent:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 3 * * ? *)
+            Description: Daily Cloudflare/AWS usage report at 12:00 JST (previous JST day)
+            State: !Ref CloudUsageScheduleState
 
 # API GatewayのURLを出力
 Outputs:
